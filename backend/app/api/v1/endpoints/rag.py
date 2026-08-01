@@ -11,9 +11,13 @@ from uuid import uuid4
 from typing import List, Optional
 
 from app.api.deps import get_current_active_user, get_db, require_permissions
+import traceback
+
 from app.core.config import settings
 from app.core.response import success_response
 from app.core.exceptions import AppException, AppErrorCode
+from app.core.logging_config import app_logger
+from app.utils.log_utils import extract_user_info_from_request
 from app.models.user import User
 from app.models.rag import KnowledgeBase
 from app.schemas.rag import (
@@ -84,8 +88,16 @@ async def upload_and_process_file(
         )
         # 将 ORM 模型转换为 Pydantic schema 并返回
         return [DocumentChunkRead.model_validate(chunk) for chunk in db_chunks]
-    except Exception:
+    except Exception as e:
         # 处理出错时清理临时文件
+        error_log_data = {
+            "error_type": "文件处理异常",
+            "file_name": file.filename,
+            "file_path": str(file_path),
+            "user": extract_user_info_from_request(request),
+        }
+        app_logger.error(f"文件处理失败: {e}", extra=error_log_data, exc_info=True)
+
         if file_path.exists():
             file_path.unlink()
         raise AppException.from_error(AppErrorCode.FILE_PROCESS_ERROR)
@@ -94,9 +106,13 @@ async def upload_and_process_file(
         if not settings.KEEP_UPLOADED_FILES and db_chunks and file_path.exists():
             try:
                 file_path.unlink()
-            except Exception:
-                # 删除失败不影响主要流程
-                pass
+            except Exception as e:
+                # 删除失败不影响主要流程，但记录日志
+                delete_error_log = {
+                    "error_type": "临时文件删除失败",
+                    "file_path": str(file_path)
+                }
+                app_logger.warning(f"临时文件删除失败: {e}", extra=delete_error_log, exc_info=True)
 
 
 @router.post("/query", response_model=RAGQueryResponse)

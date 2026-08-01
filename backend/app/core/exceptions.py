@@ -1,6 +1,10 @@
-from dataclasses import dataclass
+"""
+异常处理模块
+
+统一异常处理，结构化 JSON 日志，包含完整堆栈
+"""
 import traceback
-import json
+from dataclasses import dataclass
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -8,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.logging_config import app_logger
-from app.utils.log_utils import extract_user_info_from_request, format_log_data
+from app.utils.log_utils import extract_user_info_from_request, get_request_summary
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,9 @@ class AppErrorCode:
     FILE_NO_VALID_CONTENT = ErrorCode(400, 4007, "文件无有效内容")
     KB_ID_REQUIRED = ErrorCode(400, 4008, "知识库ID是必填项")
 
+    # 404 Not Found
+    RESOURCE_NOT_FOUND = ErrorCode(404, 4040, "资源未找到")
+
     # 401 Unauthorized
     INVALID_TOKEN = ErrorCode(401, 4010, "认证信息无效")
     USER_NOT_FOUND = ErrorCode(401, 4011, "用户不存在")
@@ -47,66 +54,60 @@ class AppErrorCode:
 
 
 class AppException(HTTPException):
-    def __init__(self, status_code, message, code=4000):
+    """业务异常"""
+    def __init__(self, status_code: int, message: str, code: int = 4000):
         super().__init__(status_code=status_code, detail=message)
         self.error_code = code
 
     @classmethod
-    def from_error(cls, error):
-        """从预定义的 ErrorCode 创建异常实例"""
+    def from_error(cls, error: ErrorCode) -> "AppException":
         return cls(status_code=error.http_status, code=error.code, message=error.message)
 
 
-async def get_request_details(request):
+async def log_exception(request: Request, error_type: str, **kwargs):
     """
-    从请求中获取详细信息用于日志记录
+    通用异常日志记录函数
+
+    Args:
+        request: FastAPI 请求对象
+        error_type: 错误类型标识
+        **kwargs: 其他日志字段
     """
-    details = {
-        "method": request.method,
-        "path": request.url.path,
-        "query_params": dict(request.query_params),
-        "client_ip": request.client.host if request.client else "unknown",
-    }
-    
-    # 尝试获取请求体
-    try:
-        content_type = request.headers.get("Content-Type", "")
-        if "application/json" in content_type.lower():
-            # 注意：这里我们不直接读取请求体，因为可能已被消费
-            # 所以只记录内容类型
-            details["content_type"] = content_type
-    except Exception:
-        pass
-    
-    # 提取用户信息
+    # 获取 RequestID（优先从响应头获取，如果没有则临时生成）
+    request_id = request.headers.get("X-Request-ID", "")
+
+    # 获取用户信息和请求摘要
     user_info = extract_user_info_from_request(request)
-    if user_info:
-        details["user_info"] = user_info
-    
-    return details
+    request_summary = get_request_summary(request)
 
-
-def _validation_error_payload(exc):
-    return [
-        {
-            "field": ".".join(str(item) for item in error["loc"]),
-            "message": error["msg"],
-            "type": error["type"],
-        }
-        for error in exc.errors()
-    ]
-
-
-async def app_exception_handler(request, exc):
-    request_details = await get_request_details(request)
+    # 构建日志数据
     log_data = {
-        "error_type": "业务异常",
-        "error_code": exc.error_code,
-        "status_code": exc.status_code,
-        "message": exc.detail,
-        "request": request_details,
+        "request_id": request_id,
+        "error_type": error_type,
+        "request": request_summary,
     }
-    app_logger.warning(format_log_data(log_data))
+
+    if user_info:
+        log_data["user"] = user_info
+
+    # 添加其他字段
+    log_data.update(kwargs)
+
+    return log_data
+
+
+async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
+    """业务异常处理"""
+    log_data = await log_exception(
+        request,
+        "business_exception",
+        error_code=exc.error_code,
+        status_code=exc.status_code,
+        message=exc.detail,
+    )
+
+    app_logger.warning(exc.detail, extra=log_data)
+
     return JSONResponse(
         status_code=exc.status_code,
         content={
@@ -117,29 +118,43 @@ async def app_exception_handler(request, exc):
     )
 
 
-async def http_exception_handler(request, exc):
-    request_details = await get_request_details(request)
-    log_data = {
-        "error_type": "HTTP 异常",
-        "status_code": exc.status_code,
-        "message": str(exc.detail),
-        "request": request_details,
-    }
-    app_logger.warning(format_log_data(log_data))
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """HTTP 异常处理"""
+    log_data = await log_exception(
+        request,
+        "http_exception",
+        status_code=exc.status_code,
+        message=str(exc.detail),
+    )
+
+    app_logger.warning(str(exc.detail), extra=log_data)
+
     return JSONResponse(
         status_code=exc.status_code,
         content={"code": exc.status_code, "message": str(exc.detail), "data": None},
     )
 
 
-async def validation_exception_handler(request, exc):
-    request_details = await get_request_details(request)
-    log_data = {
-        "error_type": "请求参数校验失败",
-        "validation_errors": exc.errors(),
-        "request": request_details,
-    }
-    app_logger.warning(format_log_data(log_data))
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """请求参数验证异常处理"""
+    log_data = await log_exception(
+        request,
+        "validation_exception",
+        validation_errors=exc.errors(),
+    )
+
+    app_logger.warning("请求参数验证失败", extra=log_data)
+
+    def _validation_error_payload(exc):
+        return [
+            {
+                "field": ".".join(str(item) for item in error["loc"]),
+                "message": error["msg"],
+                "type": error["type"],
+            }
+            for error in exc.errors()
+        ]
+
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={
@@ -150,22 +165,25 @@ async def validation_exception_handler(request, exc):
     )
 
 
-async def unhandled_exception_handler(request, exc):
-    request_details = await get_request_details(request)
-    log_data = {
-        "error_type": "未处理的服务器异常",
-        "exception": str(exc),
-        "stack_trace": traceback.format_exc(),
-        "request": request_details,
-    }
-    app_logger.error(format_log_data(log_data))
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """未处理异常处理（包含完整堆栈）"""
+    log_data = await log_exception(
+        request,
+        "unhandled_exception",
+        message=str(exc),
+        stack=traceback.format_exception(type(exc), exc, exc.__traceback__),
+    )
+
+    app_logger.error(f"未处理异常: {exc}", extra=log_data, exc_info=True)
+
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"code": 5000, "message": f"服务器内部异常: {exc}", "data": None},
     )
 
 
-def register_exception_handlers(app):
+def register_exception_handlers(app: FastAPI):
+    """注册异常处理器"""
     app.add_exception_handler(AppException, app_exception_handler)
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)

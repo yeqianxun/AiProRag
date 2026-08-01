@@ -11,47 +11,7 @@ from app.core.security import decode_access_token
 from app.core.logging_config import app_logger
 
 
-async def get_request_body(request):
-    """
-    从请求中提取请求体，避免重复消费请求流
-
-    Args:
-        request: FastAPI 请求对象
-
-    Returns:
-        dict: 请求体数据
-    """
-    try:
-        content_type = request.headers.get("Content-Type", "")
-
-        # 对于表单数据和 multipart 数据，暂不处理（避免破坏原始请求）
-        if any(x in content_type.lower() for x in ["multipart/form-data", "application/x-www-form-urlencoded"]):
-            return {"info": "form-data"}
-
-        # 尝试获取 JSON 请求体
-        if "application/json" in content_type.lower():
-            try:
-                # 先尝试从 request.state 获取，避免重复消费
-                if hasattr(request.state, "body"):
-                    return request.state.body
-
-                # 读取并缓存请求体
-                body = await request.body()
-                if body:
-                    data = json.loads(body.decode("utf-8"))
-                    request.state.body = data  # 缓存以便后续使用
-                    return data
-            except Exception:
-                pass
-
-        return {}
-
-    except Exception as e:
-        app_logger.debug(f"获取请求体失败: {e}")
-        return {}
-
-
-def extract_user_info_from_request(request):
+def extract_user_info_from_request(request: Request) -> Optional[Dict[str, Any]]:
     """
     从请求中提取用户信息（从 JWT token）
 
@@ -62,7 +22,6 @@ def extract_user_info_from_request(request):
         dict: 用户信息 { "email": "...", "is_superuser": bool } 或 None
     """
     try:
-        # 从 Authorization header 中获取 token
         auth_header = request.headers.get("Authorization", "")
         if not auth_header.startswith("Bearer "):
             return None
@@ -71,45 +30,55 @@ def extract_user_info_from_request(request):
         if not token:
             return None
 
-        # 解码 JWT token
         payload = decode_access_token(token)
         return {
             "email": payload.get("sub", ""),
             "is_superuser": payload.get("is_superuser", False)
         }
-
     except Exception as e:
         app_logger.debug(f"从请求中提取用户信息失败: {e}")
         return None
 
 
-def format_log_data(data, max_length=1000):
+def get_request_summary(request: Request) -> Dict[str, Any]:
     """
-    格式化日志数据，避免过长
+    从请求中提取摘要信息，安全处理各种请求类型
 
     Args:
-        data: 需要格式化的数据
-        max_length: 最大长度
+        request: FastAPI 请求对象
 
     Returns:
-        str: 格式化后的字符串
+        dict: 请求摘要数据
     """
-    try:
-        if isinstance(data, dict):
-            # 过滤敏感字段
-            sensitive_keys = {"password", "secret", "token", "authorization", "key", "credential"}
-            filtered = {}
-            for k, v in data.items():
-                if k.lower() in sensitive_keys:
-                    filtered[k] = "***"
-                else:
-                    filtered[k] = v
-            data = filtered
+    summary = {
+        "method": request.method,
+        "path": request.url.path,
+        "query": dict(request.query_params),
+        "client_ip": request.client.host if request.client else "unknown",
+    }
 
-        result = json.dumps(data, ensure_ascii=False)
-        if len(result) > max_length:
-            result = result[:max_length] + "..."
-        return result
+    # 获取请求头摘要（仅记录关键请求头）
+    headers = {}
+    key_headers = ["Content-Type", "Accept", "User-Agent", "X-Request-ID"]
+    for h in key_headers:
+        if h in request.headers:
+            headers[h] = request.headers[h]
+    if headers:
+        summary["headers"] = headers
 
-    except Exception:
-        return str(data)
+    # 对于 multipart/form-data 只记录类型，不消费请求体
+    content_type = request.headers.get("Content-Type", "")
+    if content_type:
+        summary["content_type"] = content_type
+
+    return summary
+
+
+def get_client_ip(request: Request) -> str:
+    """
+    获取真实客户端 IP（处理代理情况）
+    """
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"

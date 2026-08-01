@@ -1,42 +1,152 @@
 """
 日志配置模块
 
-提供统一的日志配置，包括：
-- 应用日志 (app)
-- 访问日志 (access)
-- SQLAlchemy 引擎日志
-- 按时间滚动切割 + 压缩归档 + 数量限制
+提供结构化 JSON 日志格式，统一 RequestID，适合生产环境使用
 """
+import json
 import logging
 import sys
-import gzip
-import shutil
-from logging.handlers import TimedRotatingFileHandler
+import traceback
+import uuid
+from datetime import datetime
 from pathlib import Path
+from logging.handlers import TimedRotatingFileHandler
 
 from app.core.config import settings
 
 
-def _compress_log(source: Path, target: Path) -> None:
-    """压缩日志文件为 gzip 格式"""
-    if source.exists():
-        with open(source, 'rb') as f_in:
-            with gzip.open(target, 'wb') as f_out:
-                shutil.copyfileobj(f_in, f_out)
-        # 压缩完成后删除原文件
-        source.unlink()
+class JsonFormatter(logging.Formatter):
+    """
+    结构化 JSON 日志格式化器
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        log_data = {
+            "timestamp": datetime.fromtimestamp(record.created).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "module": record.module,
+            "function": record.funcName,
+            "line": record.lineno,
+        }
+
+        # 添加异常信息
+        if record.exc_info:
+            log_data["exception"] = {
+                "type": record.exc_info[0].__name__,
+                "message": str(record.exc_info[1]),
+                "stack": traceback.format_exception(*record.exc_info),
+            }
+
+        # 添加 extra 中的所有字段
+        if hasattr(record, "__dict__"):
+            # 遍历 record 的 __dict__，找到我们需要的字段
+            extra_keys = [
+                "request_id", "user", "request", "response",
+                "error_type", "error_code", "validation_errors",
+            ]
+
+            for key in extra_keys:
+                if key in record.__dict__:
+                    log_data[key] = record.__dict__[key]
+
+        return json.dumps(log_data, ensure_ascii=False)
+
+
+def get_request_id() -> str:
+    """
+    生成或获取当前 RequestID（简化版本，实际项目可能需要更复杂的上下文管理）
+    """
+    return str(uuid.uuid4())
+
+
+def setup_app_logger() -> logging.Logger:
+    """
+    配置并返回应用日志记录器
+    """
+    logger = logging.getLogger("app")
+    logger.setLevel(logging.DEBUG if settings.DEBUG else logging.INFO)
+    logger.propagate = False  # 防止向上传播到 root logger
+
+    # 清空现有 handlers
+    if logger.handlers:
+        logger.handlers.clear()
+
+    formatter = JsonFormatter()
+
+    # 控制台 handler
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.DEBUG if settings.DEBUG else logging.INFO)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    # 文件 handler（按时间滚动，自动压缩）
+    log_dir = Path(settings.LOG_DIR)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    file_handler = ArchivedTimedRotatingFileHandler(
+        str(log_dir / "app.log"),
+        when=settings.LOG_ROTATION_WHEN,
+        backupCount=settings.LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(logging.DEBUG if settings.DEBUG else logging.INFO)
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    return logger
+
+
+def setup_access_logger() -> logging.Logger:
+    """
+    配置并返回访问日志记录器
+    """
+    logger = logging.getLogger("access")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    # 清空现有 handlers
+    if logger.handlers:
+        logger.handlers.clear()
+
+    formatter = JsonFormatter()
+
+    # 控制台 handler
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    # 文件 handler
+    log_dir = Path(settings.LOG_DIR)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    file_handler = ArchivedTimedRotatingFileHandler(
+        str(log_dir / "access.log"),
+        when=settings.LOG_ROTATION_WHEN,
+        backupCount=settings.LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    return logger
 
 
 class ArchivedTimedRotatingFileHandler(TimedRotatingFileHandler):
-    """增强版的时间滚动日志 handler，支持自动压缩归档和数量限制"""
+    """
+    增强版的时间滚动日志 handler，支持自动压缩归档和数量限制
+    """
 
     def __init__(
         self,
         filename: str,
-        when: str = 'midnight',
+        when: str = "midnight",
         interval: int = 1,
         backupCount: int = 30,
-        encoding: str = 'utf-8',
+        encoding: str = "utf-8",
         compress: bool = True,
     ):
         super().__init__(
@@ -48,143 +158,56 @@ class ArchivedTimedRotatingFileHandler(TimedRotatingFileHandler):
         )
         self.compress = compress
 
-    def _get_all_log_files(self) -> list[Path]:
-        """获取所有相关的日志文件（包括压缩和未压缩的）"""
+    def _compress_log(self, source: Path, target: Path):
+        """压缩日志文件为 gzip 格式"""
+        import gzip
+        import shutil
+
+        if source.exists():
+            with open(source, 'rb') as f_in:
+                with gzip.open(target, 'wb') as f_out:
+                    shutil.copyfileobj(f_in, f_out)
+            source.unlink()
+
+    def _cleanup_old_logs(self):
+        """清理超过数量限制的旧日志文件"""
         log_dir = Path(self.baseFilename).parent
         base_name = Path(self.baseFilename).name
 
         log_files = []
+        for f in log_dir.glob(f"{base_name}*"):
+            if f != Path(self.baseFilename):
+                log_files.append(f)
 
-        # 查找所有匹配的日志文件
-        for log_file in log_dir.glob(f"{base_name}*"):
-            # 跳过当前正在写的文件
-            if log_file == Path(self.baseFilename):
-                continue
-            log_files.append(log_file)
+        if len(log_files) > self.backupCount:
+            log_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            for f in log_files[self.backupCount:]:
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
 
-        return log_files
-
-    def _cleanup_old_logs(self) -> None:
-        """清理超过数量限制的旧日志文件"""
-        if self.backupCount <= 0:
-            return
-
-        log_files = self._get_all_log_files()
-
-        if len(log_files) <= self.backupCount:
-            return
-
-        # 按最后修改时间排序，最新的排在前面
-        log_files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
-
-        # 计算需要删除的文件数量
-        files_to_delete = log_files[self.backupCount:]
-
-        # 删除多余的文件
-        for log_file in files_to_delete:
-            try:
-                log_file.unlink()
-            except Exception:
-                pass  # 忽略删除时的错误
-
-    def doRollover(self) -> None:
-        """执行滚动，并重写以支持压缩和数量限制"""
-        # 先执行父类的滚动逻辑
+    def doRollover(self):
+        """执行滚动"""
         super().doRollover()
 
+        log_dir = Path(self.baseFilename).parent
+        base_name = Path(self.baseFilename).name
+
         if self.compress:
-            # 查找刚刚滚动出来的文件并压缩
-            log_dir = Path(self.baseFilename).parent
-            base_name = Path(self.baseFilename).name
-
-            # 查找所有可能的滚动日志文件
-            for log_file in log_dir.glob(f"{base_name}.*"):
-                # 跳过当前正在写的文件和已压缩的文件
-                if log_file.suffix == '.gz':
+            for f in log_dir.glob(f"{base_name}*"):
+                if f == Path(self.baseFilename):
                     continue
-                if log_file == Path(self.baseFilename):
+                if f.suffix == ".gz":
                     continue
 
-                # 检查文件是否已经压缩过
-                gz_file = log_file.with_suffix(log_file.suffix + '.gz')
+                gz_file = f.with_suffix(f.suffix + ".gz")
                 if not gz_file.exists():
-                    _compress_log(log_file, gz_file)
+                    self._compress_log(f, gz_file)
 
-        # 清理超过数量限制的旧日志
         self._cleanup_old_logs()
 
 
-def _ensure_log_dir() -> Path:
-    """确保日志目录存在"""
-    log_dir = Path(settings.LOG_DIR)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir
-
-
-def _build_file_handler(
-    filename: str,
-    level: int,
-    formatter: logging.Formatter,
-) -> ArchivedTimedRotatingFileHandler:
-    """创建按时间滚动并支持压缩归档的文件 handler"""
-    log_dir = _ensure_log_dir()
-    handler = ArchivedTimedRotatingFileHandler(
-        log_dir / filename,
-        when=settings.LOG_ROTATION_WHEN,
-        backupCount=settings.LOG_BACKUP_COUNT,
-        encoding="utf-8",
-        compress=settings.LOG_COMPRESS_ARCHIVES,
-    )
-    handler.setLevel(level)
-    handler.setFormatter(formatter)
-    return handler
-
-
-def setup_app_logger() -> logging.Logger:
-    """配置并返回应用日志记录器"""
-    logger = logging.getLogger("app")
-    logger.setLevel(logging.DEBUG if settings.DEBUG else logging.INFO)
-
-    formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    if not logger.handlers:
-        # 控制台 handler
-        console_handler = logging.StreamHandler(sys.stdout)
-        console_handler.setLevel(logging.DEBUG if settings.DEBUG else logging.INFO)
-        console_handler.setFormatter(formatter)
-        logger.addHandler(console_handler)
-
-        # 文件 handler（按时间滚动，自动压缩）
-        logger.addHandler(_build_file_handler("app.log", logging.DEBUG, formatter))
-
-    return logger
-
-
-def setup_access_logger() -> logging.Logger:
-    """配置并返回访问日志记录器"""
-    logger = logging.getLogger("access")
-    logger.setLevel(logging.INFO)
-
-    formatter = logging.Formatter(
-        "%(asctime)s | | | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    if not logger.handlers:
-        # 控制台 handler
-        console_handler = logging.StreamHandler(sys.stdout)
-        console_handler.setLevel(logging.INFO)
-        console_handler.setFormatter(formatter)
-        logger.addHandler(console_handler)
-
-        # 文件 handler（按时间滚动，自动压缩）
-        logger.addHandler(_build_file_handler("access.log", logging.INFO, formatter))
-
-    return logger
-
-
+# 初始化 logger
 app_logger = setup_app_logger()
 access_logger = setup_access_logger()
