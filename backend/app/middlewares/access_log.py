@@ -7,7 +7,8 @@
 - 处理耗时
 - 客户端 IP
 - 请求头信息
-- 请求体摘要
+- 请求体内容
+- 用户信息（从 JWT token 提取）
 """
 import re
 import time
@@ -20,10 +21,11 @@ from starlette.responses import Response
 from starlette.types import ASGIApp
 
 from app.core.logging_config import access_logger
+from app.utils.log_utils import extract_user_info_from_request, format_log_data
 
 
 # 默认不需要记录访问日志的路径模式
-DEFAULT_SKIP_PATTERNS: list[str] = [
+DEFAULT_SKIP_PATTERNS = [
     r"^/health$",
     r"^/docs",
     r"^/redoc",
@@ -45,23 +47,23 @@ class AccessLogMiddleware(BaseHTTPMiddleware):
 
     def __init__(
         self,
-        app: ASGIApp,
-        skip_patterns: list[str] | None = None,
-    ) -> None:
+        app,
+        skip_patterns=None,
+    ):
         super().__init__(app)
         self._skip_patterns = [
             re.compile(p) for p in (skip_patterns or DEFAULT_SKIP_PATTERNS)
         ]
 
-    def _should_skip(self, path: str) -> bool:
+    def _should_skip(self, path):
         """判断指定路径是否需要跳过日志记录"""
         return any(pattern.search(path) for pattern in self._skip_patterns)
 
     async def dispatch(
         self,
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
+        request,
+        call_next,
+    ):
         # 跳过不需要记录的路径
         if self._should_skip(request.url.path):
             return await call_next(request)
@@ -82,51 +84,66 @@ class AccessLogMiddleware(BaseHTTPMiddleware):
                 value = request.headers[header]
                 headers_info[header] = value
 
-        # 获取请求体内容类型（避免直接消费请求体）
+        # 获取查询参数
+        query_params = dict(request.query_params)
+
+        # 提取用户信息
+        user_info = extract_user_info_from_request(request)
+
+        # 获取请求体内容类型
         content_type = request.headers.get("Content-Type", "")
-        content_length = request.headers.get("Content-Length")
 
-        request_body_info = ""
-        if content_type:
-            if any(x in content_type.lower() for x in ["multipart/form-data", "octet-stream"]):
-                request_body_info = "<binary>"
-            elif content_length and int(content_length) > 1024 * 10:
-                request_body_info = f"<large-{content_length}b>"
-            else:
-                request_body_info = f"<{content_type}>"
+        # 用于存储请求体的变量
+        request_body = {}
+        body_bytes = b""
 
+        # 包装 receive 方法以安全获取请求体
+        receive_original = request._receive
+
+        async def receive_with_log():
+            nonlocal body_bytes
+            message = await receive_original()
+            if message.get("type") == "http.request":
+                body_bytes += message.get("body", b"")
+                if not message.get("more_body", False):
+                    # 完整请求体已接收，尝试解析
+                    try:
+                        if body_bytes and content_type and "application/json" in content_type.lower():
+                            content_len = len(body_bytes)
+                            if content_len < 1024 * 100:  # 限制大小
+                                request_body.update(json.loads(body_bytes.decode("utf-8")))
+                    except Exception:
+                        pass
+            return message
+
+        request._receive = receive_with_log
+
+        # 调用下一个中间件/路由
         response = await call_next(request)
 
-        # 计算耗时（毫秒）
-        duration_ms = (time.perf_counter() - start_time) * 1000
+        # 计算处理耗时
+        process_time = time.perf_counter() - start_time
 
-        # 构造详细的日志内容
-        log_parts = []
+        # 收集所有日志数据
+        log_data = {
+            "method": request.method,
+            "path": request.url.path,
+            "query_params": query_params,
+            "status_code": response.status_code,
+            "process_time": f"{process_time:.4f}s",
+            "client_ip": client_ip,
+            "headers": headers_info,
+            "request_body": request_body,
+        }
 
-        # 基础信息
-        log_parts.append(f"{client_ip:15s}")
-        log_parts.append(f'"{request.method} {request.url.path} HTTP/{request.scope.get("http_version", "1.1")}"')
-        log_parts.append(f"{response.status_code}")
-        log_parts.append(f"{duration_ms:.1f}ms")
+        # 添加用户信息
+        if user_info:
+            log_data["user_info"] = user_info
 
-        # 查询参数
-        if request.query_params:
-            log_parts.append(f"?{request.query_params}")
+        # 格式化并记录日志
+        access_logger.info(format_log_data(log_data))
 
-        # 请求头信息
-        if headers_info:
-            headers_str = " | ".join([f"{k}={v}" for k, v in headers_info.items()])
-            log_parts.append(f"[{headers_str}]")
-
-        # 请求体信息
-        if request_body_info:
-            log_parts.append(f"body={request_body_info}")
-
-        # 合并并记录
-        log_line = " ".join(log_parts)
-        access_logger.info(log_line)
-
-        # 在响应头中添加处理耗时（方便调试）
-        response.headers["X-Process-Time-Ms"] = f"{duration_ms:.1f}"
+        # 在响应头中添加处理耗时
+        response.headers["X-Process-Time"] = f"{process_time:.4f}"
 
         return response
