@@ -8,24 +8,20 @@
 
 import os
 import hashlib
-import threading
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from langchain_community.document_loaders import TextLoader, PyPDFLoader, Docx2txtLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
 
 from app.core.config import settings
 from app.core.exceptions import AppException, AppErrorCode
 from app.models.rag import File, DocumentChunk, KnowledgeBase
 from app.utils.rag_utils import clean_rag_text
+from app.utils.bge_m3_client import get_embeddings, get_embedding
 
 logger = __import__('app.core.logging_config').core.logging_config.app_logger
-
-# 全局 embedding 模型实例
-_embedding_model: HuggingFaceEmbeddings | None = None
 
 
 def calculate_md5(file_path: str) -> str:
@@ -35,74 +31,6 @@ def calculate_md5(file_path: str) -> str:
         for chunk in iter(lambda: f.read(4096), b""):
             hash_md5.update(chunk)
     return hash_md5.hexdigest()
-
-
-class EmbeddingModelSingleton:
-    _instance: HuggingFaceEmbeddings | None = None
-    _lock = threading.Lock()
-
-    @classmethod
-    def get_instance(cls) -> HuggingFaceEmbeddings:
-        if cls._instance is not None:
-            return cls._instance
-
-        with cls._lock:
-            if cls._instance is not None:
-                return cls._instance
-
-            device = "cpu"
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    device = "cuda"
-            except Exception as e:
-                logger.warning(f"GPU检测失败，使用CPU: {e}")
-
-            try:
-                logger.info(f"加载模型 {settings.EMBEDDING_MODEL}，设备 {device}")
-                cls._instance = HuggingFaceEmbeddings(
-                    model_name=settings.EMBEDDING_MODEL,
-                    model_kwargs={"device": device},
-                    encode_kwargs={"normalize_embeddings": True}
-                )
-            except Exception as e:
-                logger.error("模型加载失败", exc_info=True)
-                cls._instance = None
-                raise RuntimeError("模型加载失败") from e
-            return cls._instance
-
-    @classmethod
-    def reset(cls):
-        """重置模型实例，释放资源"""
-        with cls._lock:
-            if cls._instance is not None:
-                # 清理模型实例
-                del cls._instance
-                cls._instance = None
-
-                # 触发垃圾回收
-                import gc
-                gc.collect()
-
-                # 清理 CUDA 显存（如果可用）
-                try:
-                    import torch
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except:
-                    pass
-
-                logger.info("Embedding模型已释放，下次调用将重新加载")
-
-
-# 对外暴露统一入口
-def get_embedding_model() -> HuggingFaceEmbeddings:
-    return EmbeddingModelSingleton.get_instance()
-
-
-def reset_embedding_model():
-    """重置 embedding 模型，释放内存和显存"""
-    EmbeddingModelSingleton.reset()
 
 
 def get_loader(file_path: str):
@@ -132,11 +60,13 @@ async def process_file(
     user_id: Optional[int] = None,
     kb_id: Optional[int] = None
 ) -> List[DocumentChunk]:
+    """
+    RAG 文件处理流程 - 完整事务版本
+    确保所有数据要么全部成功，要么全部回滚，防止部分数据入库
+    """
     if kb_id is None:
-        kb_id = settings.DEFAULT_KB_ID
-    """
-     RAG 文件处理流程
-    """
+        raise AppException.from_error(AppErrorCode.KB_ID_REQUIRED)
+
     logger.info(f"开始处理文件: {file_name}")
 
     try:
@@ -168,9 +98,10 @@ async def process_file(
             chunks_result = await session.execute(existing_chunks_query)
             return chunks_result.scalars().all()
 
-        # 3. 加载并清洗文档
+        # 3. 先加载、清洗、切分、向量化文档（都在事务外完成）
         docs = load_documents(file_path)
         clean_docs = []
+
         for doc in docs:
             clean_content = clean_rag_text(
                 doc.page_content,
@@ -186,26 +117,7 @@ async def process_file(
 
         logger.info(f"文档加载完成，共 {len(clean_docs)} 页")
 
-        # 4. 保存 File 到数据库
-        db_file = File(
-            kb_id=kb_id,
-            user_id=user_id,
-            filename=file_name,
-            file_path=file_path,
-            file_size=file_size,
-            file_type=file_path_obj.suffix.lower(),
-            md5_hash=md5_hash,
-            chunk_size=settings.CHUNK_SIZE,
-            chunk_overlap=settings.CHUNK_OVERLAP
-        )
-        session.add(db_file)
-        await session.commit()
-        await session.refresh(db_file)
-        saved_file_id = db_file.id
-
-        logger.info(f"文件元数据已保存，ID: {saved_file_id}, MD5: {md5_hash}")
-
-        # 5. 文档切分
+        # 4. 文档切分
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=settings.CHUNK_SIZE,
             chunk_overlap=settings.CHUNK_OVERLAP
@@ -213,33 +125,58 @@ async def process_file(
         splits = splitter.split_documents(clean_docs)
         logger.info(f"文档切分完成，共 {len(splits)} 个切片")
 
-        # 6. 向量化
-        model = get_embedding_model()
+        # 5. 向量化 - 调用本地 BGEM3 服务
         texts = [split.page_content for split in splits]
-        embeddings = model.embed_documents(texts)
+        embeddings = await get_embeddings(texts, is_query=False)
+
+        # ===== 关键部分：从这里开始，所有数据库操作都在一个事务中完成 =====
+        # 6. 保存 File 到数据库（先不提交）
+        db_file = File(
+            kb_id=kb_id,
+            filename=file_name,
+            file_path=file_path,
+            md5_hash=md5_hash
+        )
+        session.add(db_file)
+        await session.flush()  # 刷新以获取文件ID，但不提交事务
+        saved_file_id = db_file.id
+
+        logger.info(f"文件元数据已准备，ID: {saved_file_id}, MD5: {md5_hash}")
 
         # 7. 保存 DocumentChunk 到数据库
         db_chunks = []
         for idx, (split, embedding) in enumerate(zip(splits, embeddings)):
+            # 提取元数据
+            chunk_metadata = {}
+            if hasattr(split, "metadata") and split.metadata:
+                chunk_metadata = split.metadata.copy()
+
             db_chunk = DocumentChunk(
                 file_id=saved_file_id,
                 kb_id=kb_id,
-                user_id=user_id,
                 chunk_index=idx,
                 content=split.page_content,
-                embedding=embedding
+                embedding=embedding,
+                chunk_meta=chunk_metadata
             )
             session.add(db_chunk)
             db_chunks.append(db_chunk)
 
+        # 8. 最后一起提交所有更改
         await session.commit()
+
+        # 9. 刷新文件记录以获取完整数据
+        await session.refresh(db_file)
+
         logger.info(f"文件处理完成，共保存 {len(db_chunks)} 个文档切片")
 
         return db_chunks
 
     except Exception as e:
+        # 发生任何异常都完全回滚事务，确保没有部分数据入库
         await session.rollback()
-        logger.error(f"文件处理失败: {file_name}, 错误: {str(e)}")
+        logger.error(f"文件处理失败: {file_name}, 错误: {str(e)}", exc_info=True)
+
         if isinstance(e, AppException):
             raise
         raise AppException.from_error(AppErrorCode.FILE_PROCESS_ERROR)
@@ -252,7 +189,7 @@ async def delete_file(
     kb_id: Optional[int] = None
 ) -> bool:
     """
-    删除文件及其相关向量数据
+    删除文件及其相关向量数据 - 事务安全版本
     """
     logger.info(f"开始删除文件: file_id={file_id}")
 
@@ -260,8 +197,6 @@ async def delete_file(
         stmt = select(File).where(File.id == file_id)
         if kb_id is not None:
             stmt = stmt.where(File.kb_id == kb_id)
-        if user_id is not None:
-            stmt = stmt.where(File.user_id == user_id)
 
         result = await session.execute(stmt)
         db_file = result.scalar_one_or_none()
@@ -270,7 +205,7 @@ async def delete_file(
             logger.warning(f"删除文件不存在或无权限: file_id={file_id}")
             return False
 
-        # 删除磁盘文件
+        # 先删除磁盘文件
         file_path = Path(db_file.file_path)
         if file_path.exists():
             file_path.unlink()
@@ -288,7 +223,7 @@ async def delete_file(
         raise
     except Exception as e:
         await session.rollback()
-        logger.error(f"文件删除失败: file_id={file_id}, 错误: {str(e)}")
+        logger.error(f"文件删除失败: file_id={file_id}, 错误: {str(e)}", exc_info=True)
         raise AppException.from_error(AppErrorCode.FILE_PROCESS_ERROR)
 
 
@@ -298,17 +233,15 @@ async def delete_kb_all(
     user_id: Optional[int] = None
 ) -> Dict[str, int]:
     """
-    批量删除指定知识库的所有文件及其相关向量数据
+    批量删除指定知识库的所有文件及其相关向量数据 - 事务安全版本
     """
     logger.info(f"开始批量删除知识库文件: kb_id={kb_id}")
 
     try:
         from sqlalchemy import delete
 
-        # 查询文件列表（使用复合索引加速）
+        # 查询文件列表
         stmt = select(File).where(File.kb_id == kb_id)
-        if user_id is not None:
-            stmt = stmt.where(File.user_id == user_id)
 
         result = await session.execute(stmt)
         files_to_delete = result.scalars().all()
@@ -325,13 +258,11 @@ async def delete_kb_all(
 
         # 批量删除数据库记录 - 直接删除 File 记录，DocumentChunk 会级联删除
         delete_files_stmt = delete(File).where(File.kb_id == kb_id)
-        if user_id is not None:
-            delete_files_stmt = delete_files_stmt.where(File.user_id == user_id)
 
         file_result = await session.execute(delete_files_stmt)
         deleted_files = file_result.rowcount
 
-        # 因为是级联删除，我们无法直接获得 deleted_chunks 数量
+        # 提交事务
         await session.commit()
 
         logger.info(f"知识库批量删除完成: 删除文件数={deleted_files}")
@@ -345,7 +276,7 @@ async def delete_kb_all(
         raise
     except Exception as e:
         await session.rollback()
-        logger.error(f"知识库批量删除失败: kb_id={kb_id}, 错误: {str(e)}")
+        logger.error(f"知识库批量删除失败: kb_id={kb_id}, 错误: {str(e)}", exc_info=True)
         raise AppException.from_error(AppErrorCode.FILE_PROCESS_ERROR)
 
 
@@ -358,52 +289,31 @@ async def vector_search(
 ) -> List[Dict[str, Any]]:
     """
     向量检索 - 优化版
-    1. 先通过 DocumentChunk 表过滤（使用复合索引）再计算向量距离
-    2. 只查询需要的字段
-    3. 相似度阈值下推到 SQL
-    4. 利用 pgvector 索引
     """
     if not query or not query.strip():
         return []
 
     logger.info(f"开始向量检索: 查询={query}, top_k={top_k}")
 
-    # 1. 生成查询向量
-    model = get_embedding_model()
-    query_embedding = model.embed_query(query.strip())
-
-    # 计算距离阈值（cosine_similarity = 1 - cosine_distance）
-    min_similarity = settings.MIN_SIMILARITY_SCORE
-    max_distance = 1 - min_similarity
+    # 1. 生成查询向量 - 调用本地 BGEM3 服务
+    query_embedding = await get_embedding(query.strip(), is_query=True)
 
     # 2. 构建优化后的查询
-    # - 先在 DocumentChunk 表应用过滤条件（使用复合索引）
-    # - 只选择需要的字段，避免全表字段传输
-    # - 相似度阈值下推到 SQL 层
     stmt = (
         select(
             DocumentChunk.id.label("chunk_id"),
             DocumentChunk.content,
             DocumentChunk.chunk_index,
+            DocumentChunk.chunk_meta,
             File.filename.label("file_name"),
             (1 - DocumentChunk.embedding.cosine_distance(query_embedding)).label('similarity')
         )
         .join(File, DocumentChunk.file_id == File.id)
     )
 
-    # 先应用过滤条件（通过 DocumentChunk 表，利用复合索引）
+    # 应用过滤条件
     if kb_id is not None:
         stmt = stmt.where(DocumentChunk.kb_id == kb_id)
-    if user_id is not None:
-        stmt = stmt.where(DocumentChunk.user_id == user_id)
-
-    # 过滤掉已删除的记录
-    stmt = stmt.where(DocumentChunk.is_deleted == False)
-
-    # 相似度阈值下推，在数据库层过滤低分结果
-    stmt = stmt.where(
-        DocumentChunk.embedding.cosine_distance(query_embedding) <= max_distance
-    )
 
     # 最后排序和限制
     stmt = (
@@ -419,7 +329,7 @@ async def vector_search(
         logger.info("向量检索完成: 结果数=0")
         return []
 
-    # 3. 处理结果 - 直接使用查询到的字段
+    # 3. 处理结果
     final_results = []
     for record in records:
         similarity_float = float(record.similarity) if record.similarity is not None else 0.0
@@ -428,7 +338,8 @@ async def vector_search(
             "score": similarity_float,
             "file_name": record.file_name,
             "chunk_index": record.chunk_index,
-            "chunk_id": record.chunk_id
+            "chunk_id": record.chunk_id,
+            "metadata": record.chunk_meta if record.chunk_meta else {}
         })
 
     logger.info(f"向量检索完成: 结果数={len(final_results)}")
@@ -439,14 +350,13 @@ async def vector_search(
 # 知识库管理业务逻辑
 # ======================================
 
-
 async def create_knowledge_base(
     session: AsyncSession,
     name: str,
+    user_id: int,
     description: Optional[str] = None,
     is_public: bool = False,
-    kb_metadata: Optional[str] = None,
-    user_id: Optional[int] = None
+    kb_extra: Optional[Dict] = None
 ):
     """
     创建知识库
@@ -457,7 +367,7 @@ async def create_knowledge_base(
         name=name,
         description=description,
         is_public=is_public,
-        kb_metadata=kb_metadata,
+        kb_extra=kb_extra if kb_extra is not None else {},
         user_id=user_id
     )
     session.add(db_kb)
@@ -514,11 +424,11 @@ async def get_knowledge_bases(
 async def update_knowledge_base(
     session: AsyncSession,
     kb_id: int,
-    user_id: Optional[int] = None,
+    user_id: int,
     name: Optional[str] = None,
     description: Optional[str] = None,
     is_public: Optional[bool] = None,
-    kb_metadata: Optional[str] = None
+    kb_extra: Optional[Dict] = None
 ):
     """
     更新知识库
@@ -527,8 +437,7 @@ async def update_knowledge_base(
 
     # 获取要更新的知识库
     stmt = select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-    if user_id is not None:
-        stmt = stmt.where(KnowledgeBase.user_id == user_id)
+    stmt = stmt.where(KnowledgeBase.user_id == user_id)
 
     result = await session.execute(stmt)
     db_kb = result.scalar_one_or_none()
@@ -544,8 +453,8 @@ async def update_knowledge_base(
         db_kb.description = description
     if is_public is not None:
         db_kb.is_public = is_public
-    if kb_metadata is not None:
-        db_kb.kb_metadata = kb_metadata
+    if kb_extra is not None:
+        db_kb.kb_extra = kb_extra
 
     await session.commit()
     await session.refresh(db_kb)
@@ -557,18 +466,17 @@ async def update_knowledge_base(
 async def delete_knowledge_base(
     session: AsyncSession,
     kb_id: int,
-    user_id: Optional[int] = None
+    user_id: int
 ) -> bool:
     """
-    删除知识库及其所有内容
+    删除知识库及其所有内容 - 事务安全版本
     """
     logger.info(f"删除知识库: kb_id={kb_id}")
 
     try:
         # 获取知识库
         stmt = select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        if user_id is not None:
-            stmt = stmt.where(KnowledgeBase.user_id == user_id)
+        stmt = stmt.where(KnowledgeBase.user_id == user_id)
 
         result = await session.execute(stmt)
         db_kb = result.scalar_one_or_none()
@@ -597,5 +505,5 @@ async def delete_knowledge_base(
 
     except Exception as e:
         await session.rollback()
-        logger.error(f"知识库删除失败: kb_id={kb_id}, 错误: {str(e)}")
+        logger.error(f"知识库删除失败: kb_id={kb_id}, 错误: {str(e)}", exc_info=True)
         raise AppException.from_error(AppErrorCode.FILE_PROCESS_ERROR)

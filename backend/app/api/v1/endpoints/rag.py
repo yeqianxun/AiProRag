@@ -30,8 +30,7 @@ from app.schemas.rag import (
 )
 from app.services.rag_service import (
     process_file, vector_search, delete_file, delete_kb_all,
-    create_knowledge_base, get_knowledge_base, get_knowledge_bases, update_knowledge_base, delete_knowledge_base,
-    reset_embedding_model
+    create_knowledge_base, get_knowledge_base, get_knowledge_bases, update_knowledge_base, delete_knowledge_base
 )
 
 
@@ -83,7 +82,6 @@ async def upload_and_process_file(
             user_id=current_user.id,
             kb_id=kb_id
         )
-
         # 将 ORM 模型转换为 Pydantic schema 并返回
         return [DocumentChunkRead.model_validate(chunk) for chunk in db_chunks]
     except Exception:
@@ -282,13 +280,3 @@ async def delete_kb_endpoint(
         raise AppException.from_error(AppErrorCode.RESOURCE_NOT_FOUND)
 
     return success_response({"message": "Knowledge base deleted successfully"})
-
-
-@router.post("/reset-embedding-model")
-async def reset_embedding_model_endpoint(
-    request: Request,
-    current_user: User = Depends(require_permissions("rag:delete")),
-):
-    """重置 embedding 模型，释放内存和显存"""
-    reset_embedding_model()
-    return success_response({"message": "Embedding model has been reset successfully"})

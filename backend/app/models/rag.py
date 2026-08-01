@@ -55,7 +55,7 @@ class File(Base, TimestampMixin):
     document_chunks = relationship("DocumentChunk", back_populates="file", cascade="all, delete-orphan")
 
     __table_args__ = (
-        UniqueConstraint("kb_id", "md5_hash", name="uk_file_kb_md5"),
+        UniqueConstraint("kb_id", "md5_hash","is_deleted", name="uk_file_kb_md5"),
         Index("idx_file_kb_del", "kb_id", "is_deleted"),
         # Index("idx_file_user_kb", "user_id", "kb_id"),
         {"comment": "知识库上传文件表"},
@@ -83,12 +83,17 @@ class DocumentChunk(Base, TimestampMixin):
     # SQLAlchemy default=dict 存在经典坑：类作用域单例共享字典，极端场景出现不同行互相污染数据。修复写法：使用 default=lambda: {}
     chunk_meta: Mapped[dict] = mapped_column(JSONB, nullable=False, default=lambda: {})
 
+
     # 关联关系
     file = relationship("File", back_populates="document_chunks")
     knowledge_base = relationship("KnowledgeBase", viewonly=True)
 
     __table_args__ = (
         UniqueConstraint("file_id", "chunk_index", name="uk_chunk_file_index"),
+        #  db.query(DocumentChunk)\
+        # .filter(DocumentChunk.kb_id == kb_id, DocumentChunk.is_deleted == False)\
+        # .order_by(DocumentChunk.embedding.cosine_distance(query_vec))\
+        # .limit(top_k)
         # m	16	8-64	连接度，越大召回越高、内存越大
         # ef_construction	64	32-200	构建质量，越大索引越好、构建越慢
         # ef_search	40	20-200	查询精度，越大召回越高、查询越慢

@@ -91,17 +91,6 @@ async def background_initialization():
             app_logger.info("数据库初始化完成")
         else:
             app_logger.error("数据库初始化失败，将在首次请求时尝试")
-
-        # 预热 Embedding 模型（后台非阻塞）
-        if settings.PRELOAD_EMBEDDING_MODEL:
-            try:
-                app_logger.info("开始后台预热 Embedding 模型...")
-                from app.services.rag_service import get_embedding_model
-                get_embedding_model()
-                app_logger.info("Embedding 模型后台预热已完成")
-            except Exception as e:
-                app_logger.warning(f"Embedding 模型后台预热启动失败: {str(e)}")
-                app_logger.warning("将在首次 RAG 请求时加载模型")
     except Exception as e:
         app_logger.error(f"后台初始化异常: {str(e)}")
         app_logger.error("完整堆栈:")

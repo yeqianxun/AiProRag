@@ -31,10 +31,9 @@ class Settings(BaseSettings):
     )
     UPLOAD_DIR: str = "./uploads"
     LOG_DIR: str = "./logs"
-    MAX_FILE_SIZE_MB: int = 100
+    MAX_FILE_SIZE_MB: int = 10
     KEEP_UPLOADED_FILES: bool = False
-    PRELOAD_EMBEDDING_MODEL: bool = True
-    
+
     # 日志配置
     LOG_ROTATION_WHEN: str = "midnight"  # 日志滚动时间：midnight, H, D, etc.
     LOG_BACKUP_COUNT: int = 30  # 日志保留份数
@@ -44,10 +43,9 @@ class Settings(BaseSettings):
     DEFAULT_ADMIN_PASSWORD: str = "Admin@123456"
     DEFAULT_ADMIN_FULL_NAME: str = "Platform Admin"
 
-    # Embedding 配置
-    EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
-    EMBEDDING_DIMENSIONS: int = 384  # all-MiniLM-L6-v2 的维度
-    EMBEDDING_DEVICE: Optional[str] = None  # 可选：显式指定设备，如 "cuda", "cpu"；None 表示自动检测
+    # BGEM3 向量服务配置
+    BGEM3_SERVICE_URL: str = "http://localhost:8008/embed"  # BGEM3 向量服务地址
+    EMBEDDING_DIMENSIONS: int = 1024  # BGEM3 的维度
 
     # 文档切分配置
     CHUNK_SIZE: int = 1000
