@@ -103,9 +103,10 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
         "business_exception",
         error_code=exc.error_code,
         status_code=exc.status_code,
-        message=exc.detail,
+        msg=exc.detail,
     )
-
+    if "msg" in log_data:
+        log_data["err_msg"] = log_data.pop("msg")
     app_logger.warning(exc.detail, extra=log_data)
 
     return JSONResponse(

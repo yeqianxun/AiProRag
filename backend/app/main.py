@@ -1,7 +1,22 @@
 import asyncio
 import platform
 import traceback
+import atexit
 from contextlib import asynccontextmanager
+
+# 禁用 PyTorch Dynamo 的 atexit 回调，避免 Ctrl+C 时的警告
+try:
+    import torch._dynamo.utils
+    torch._dynamo.utils.dump_compile_times = lambda: None
+    # 或者直接移除 atexit 注册
+    for func in atexit._exithandlers.copy():
+        if func and hasattr(func[0], '__name__') and 'dump_compile_times' in func[0].__name__:
+            try:
+                atexit.unregister(func[0])
+            except Exception:
+                pass
+except Exception:
+    pass
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware

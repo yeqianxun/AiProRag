@@ -145,7 +145,7 @@ async def process_file(
 
         # 7. 保存 DocumentChunk 到数据库
         db_chunks = []
-        for idx, (split, embedding) in enumerate(zip(splits, embeddings)):
+        for idx, (split, embedding) in enumerate[tuple[Any, List[float]]](zip(splits, embeddings)):
             # 提取元数据
             chunk_metadata = {}
             if hasattr(split, "metadata") and split.metadata:
