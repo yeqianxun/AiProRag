@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "./uploads"
     LOG_DIR: str = "./logs"
     MAX_FILE_SIZE_MB: int = 10
-    KEEP_UPLOADED_FILES: bool = False
+    KEEP_UPLOADED_FILES: bool = True
 
     # 日志配置
     LOG_ROTATION_WHEN: str = "midnight"  # 日志滚动时间：midnight, H, D, etc.
